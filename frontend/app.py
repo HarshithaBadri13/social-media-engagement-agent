@@ -1,8 +1,61 @@
+import html
+import json
 import re
 import sys
 import textwrap
 from pathlib import Path
 import streamlit as st
+import streamlit.components.v1 as components
+
+
+def escape_html_text(value: str, preserve_newlines: bool = False) -> str:
+    """Escape HTML special characters safely, optionally converting newlines to <br>."""
+    escaped = html.escape(str(value or ""))
+    return escaped.replace("\n", "<br>") if preserve_newlines else escaped
+
+
+def render_copy_button(text_to_copy: str, button_id: str, label: str = "📋 Copy Response"):
+    """Render a real client-side clipboard copy button inside a compact iframe."""
+    payload = json.dumps(text_to_copy or "")
+    components.html(
+        f"""
+        <!DOCTYPE html>
+        <html>
+        <body style="margin:0;padding:0;background:transparent;overflow:hidden;font-family:'Plus Jakarta Sans','Inter',sans-serif;">
+          <button id="btn_{button_id}" style="
+            width:100%;height:42px;border-radius:10px;border:1px solid rgba(255,255,255,0.14);
+            background:rgba(255,255,255,0.06);color:#F8FAFC;font-size:14px;font-weight:600;
+            cursor:pointer;transition:all 0.2s ease;display:flex;align-items:center;justify-content:center;gap:6px;
+          ">{html.escape(label)}</button>
+          <script>
+            const btn = document.getElementById("btn_{button_id}");
+            const text = {payload};
+            btn.addEventListener("click", async () => {{
+              try {{
+                await navigator.clipboard.writeText(text);
+              }} catch (e) {{
+                const ta = document.createElement("textarea");
+                ta.value = text;
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand("copy");
+                document.body.removeChild(ta);
+              }}
+              btn.textContent = "✅ Copied!";
+              btn.style.borderColor = "rgba(16,185,129,0.6)";
+              btn.style.background = "rgba(16,185,129,0.2)";
+              setTimeout(() => {{
+                btn.textContent = {json.dumps(label)};
+                btn.style.borderColor = "rgba(255,255,255,0.14)";
+                btn.style.background = "rgba(255,255,255,0.06)";
+              }}, 1800);
+            }});
+          </script>
+        </body>
+        </html>
+        """,
+        height=46,
+    )
 
 
 def render_html_block(html_content: str):
@@ -20,8 +73,9 @@ def render_html_block(html_content: str):
         st.markdown(cleaned, unsafe_allow_html=True)
 
 
-# Ensure workspace root is always on sys.path
-ROOT_DIR = Path(__file__).resolve().parents[1]
+# Ensure workspace root is always on sys.path (works whether run via app.py or frontend/app.py)
+_HERE = Path(__file__).resolve()
+ROOT_DIR = _HERE.parent if (_HERE.parent / "backend").is_dir() else _HERE.parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
@@ -33,6 +87,8 @@ try:
         reset_brand_profile,
         save_emotion_reply,
         get_saved_emotion_replies,
+        save_post_feedback,
+        get_saved_post_feedback,
     )
 except ImportError:
     from database import (
@@ -41,6 +97,8 @@ except ImportError:
         reset_brand_profile,
         save_emotion_reply,
         get_saved_emotion_replies,
+        save_post_feedback,
+        get_saved_post_feedback,
     )
 
 # Attach database methods to agent module to handle running Streamlit caches
@@ -54,6 +112,10 @@ if not hasattr(agent, "save_emotion_reply"):
     agent.save_emotion_reply = save_emotion_reply
 if not hasattr(agent, "get_saved_emotion_replies"):
     agent.get_saved_emotion_replies = get_saved_emotion_replies
+if not hasattr(agent, "save_post_feedback"):
+    agent.save_post_feedback = save_post_feedback
+if not hasattr(agent, "get_saved_post_feedback"):
+    agent.get_saved_post_feedback = get_saved_post_feedback
 
 st.set_page_config(
     page_title="Social Media Engagement Agent",
@@ -1356,7 +1418,7 @@ st.markdown(
 
     /* Tab Box 4: Brand Voice - Teal/Emerald Hover */
     div[data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] > div:nth-child(4) label:hover,
-    div[data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] > label:nth-child(4)::hover,
+    div[data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] > label:nth-child(4):hover,
     div[data-testid="stSidebar"] [data-testid="stRadio"] [data-testid="stRadioButton"]:nth-child(4) label:hover {
         background: linear-gradient(135deg, rgba(20, 184, 166, 0.22) 0%, rgba(16, 185, 129, 0.18) 100%) !important;
         border-color: rgba(20, 184, 166, 0.65) !important;
@@ -2429,8 +2491,8 @@ with st.sidebar:
                 <span class="avatar-online-dot"></span>
             </div>
             <div class="user-info">
-                <div class="user-name">{user_name}</div>
-                <div class="user-email">{user_email}</div>
+                <div class="user-name">{escape_html_text(user_name)}</div>
+                <div class="user-email">{escape_html_text(user_email)}</div>
             </div>
             <div class="user-status-pill">
                 <span class="user-online-ping">●</span> Active
@@ -2482,7 +2544,7 @@ with st.sidebar:
     # AI ENGINE STATUS Section with glowing dots & badge pills
     voice_dot = "dot-teal" if brand_configured else "dot-amber"
     voice_badge_cls = "status-badge-teal" if brand_configured else "status-badge-amber"
-    voice_val = saved_brand['brand_name'] if brand_configured else "Not Configured"
+    voice_val = escape_html_text(saved_brand['brand_name']) if brand_configured else "Not Configured"
     st.markdown(
         f"""
         <div class="sidebar-nav-heading" style="margin-top: 1.85rem; margin-bottom: 0.8rem;">
@@ -2527,11 +2589,12 @@ with st.sidebar:
 
     if st.button("↪  Sign out", use_container_width=True, key="sidebar_sign_out"):
         st.session_state.page = "landing"
-        st.session_state.pop("profile", None)
+        for _k in ["profile", "post", "ea_result", "ea_analysis", "audience_insights"]:
+            st.session_state.pop(_k, None)
         st.rerun()
 
 
-def draft_ui(kind, generate, topic_value=None):
+def draft_ui(kind, generate, topic_value=None, platform_value="Instagram", user_email="default"):
     """Side-by-side: no memory vs Hindsight memory, then feedback -> retained."""
     first, second = st.columns(2)
     plain_panel = first.empty()
@@ -2598,9 +2661,12 @@ def draft_ui(kind, generate, topic_value=None):
             st.session_state[kind] = {
                 "plain": plain,
                 "mem": memory_draft,
+                "status": None,
+                "status_msg": "",
             }
-            # Synchronize text area with newly generated draft
+            # Synchronize text area and note with newly generated draft
             st.session_state[f"edit_{kind}"] = memory_draft["draft"]
+            st.session_state[f"note_{kind}"] = ""
 
     output = st.session_state.get(kind)
     if not output:
@@ -2612,33 +2678,92 @@ def draft_ui(kind, generate, topic_value=None):
         if output["mem"]["draft"]:
             show_result(memory_panel, "With Hindsight memory", output["mem"], use_memory=True)
 
+    st.session_state.setdefault(f"edit_{kind}", output["mem"]["draft"])
+    st.session_state.setdefault(f"note_{kind}", "")
+    pending_sync = st.session_state.pop(f"_pending_sync_{kind}", None)
+    if pending_sync:
+        st.session_state[f"edit_{kind}"] = pending_sync.get("edit", output["mem"]["draft"])
+        st.session_state[f"note_{kind}"] = pending_sync.get("note", "")
+
     edited = st.text_area(
         "Edit the memory-powered draft (your edits teach the agent)",
-        value=output["mem"]["draft"],
         key=f"edit_{kind}",
     )
+    feedback_note = st.text_input(
+        "Feedback / rejection reason (optional)",
+        placeholder="e.g. Too formal, shorten the hook, or avoid generic hashtags...",
+        key=f"note_{kind}",
+    )
+    is_error_draft = (output["mem"]["draft"] or "").strip().startswith(("[LLM", "[Generation", "[Memory generation", "[Please enter"))
     approve, reject = st.columns(2)
     if approve.button("✅ Approve", key=f"ok_{kind}", type="primary", use_container_width=True):
-        changed = edited != output["mem"]["draft"]
-        saved = agent.remember_feedback(
-            kind,
-            output["mem"]["draft"],
-            "edited" if changed else "approved",
-            edited if changed else None,
-        )
-        st.session_state[kind]["mem"]["draft"] = edited
-        if saved is None:
-            st.success("✅ Draft approved! Saved to current session (Hindsight memory offline).")
+        if is_error_draft:
+            st.warning("⚠️ Cannot approve an error placeholder. Fix the issue and regenerate first.")
         else:
-            st.success("✅ Draft approved and permanently saved to agent memory! The agent will remember your preferences.")
-        st.toast("Saved to memory.")
+            changed = edited.strip() != (output["mem"]["draft"] or "").strip()
+            decision = "edited" if changed else "approved"
+            with st.spinner("Saving approval to database & agent memory..."):
+                rec = agent.record_post_decision(
+                    platform=platform_value,
+                    topic=topic_value or "",
+                    original_draft=output["mem"]["draft"],
+                    final_draft=edited,
+                    decision=decision,
+                    feedback_note=feedback_note,
+                    user_email=user_email,
+                )
+            if "error" in rec:
+                st.warning(rec["error"])
+            else:
+                st.session_state[kind]["mem"]["draft"] = edited
+                st.session_state[kind]["status"] = decision
+                mem_status = "Hindsight memory & SQLite" if rec.get("hindsight_saved") else "SQLite (Hindsight offline)"
+                st.session_state[kind]["status_msg"] = (
+                    f"✅ Draft {'edited & approved' if changed else 'approved'}! "
+                    f"Saved to {mem_status} (record #{rec.get('saved_id')})."
+                )
+                show_result(memory_panel, "With Hindsight memory", st.session_state[kind]["mem"], use_memory=True)
+                st.toast("Approved and saved!")
+
     if reject.button("❌ Reject", key=f"no_{kind}", type="secondary", use_container_width=True):
-        saved = agent.remember_feedback(kind, output["mem"]["draft"], "rejected", edited)
-        if saved is None:
-            st.info("❌ Draft rejected. Noted for future generations (Hindsight memory offline).")
+        if is_error_draft:
+            st.warning("⚠️ Cannot save rejection feedback for an error placeholder.")
         else:
-            st.info("❌ Rejection feedback saved to memory. The agent will adapt next time.")
-        st.toast("Rejection saved to memory.")
+            with st.spinner("Recording rejection feedback to database & agent memory..."):
+                rec = agent.record_post_decision(
+                    platform=platform_value,
+                    topic=topic_value or "",
+                    original_draft=output["mem"]["draft"],
+                    final_draft=edited,
+                    decision="rejected",
+                    feedback_note=feedback_note,
+                    user_email=user_email,
+                )
+            if "error" in rec:
+                st.warning(rec["error"])
+            else:
+                st.session_state[kind]["status"] = "rejected"
+                mem_status = "Hindsight memory & SQLite" if rec.get("hindsight_saved") else "SQLite (Hindsight offline)"
+                st.session_state[kind]["status_msg"] = (
+                    f"❌ Draft rejected and logged to {mem_status} (record #{rec.get('saved_id')}). "
+                    "Click 'Regenerate Improved Draft' below to create a new version."
+                )
+                st.toast("Rejection saved!")
+
+    status = st.session_state[kind].get("status")
+    status_msg = st.session_state[kind].get("status_msg")
+    if status in ("approved", "edited") and status_msg:
+        st.success(status_msg)
+    elif status == "rejected" and status_msg:
+        st.warning(status_msg)
+        if st.button("🔄 Regenerate Improved Draft", key=f"regen_after_reject_{kind}", type="primary"):
+            with st.spinner("Generating an improved draft using your rejection feedback..."):
+                improved = normalize_result(generate(True))
+            st.session_state[kind]["mem"] = improved
+            st.session_state[kind]["status"] = None
+            st.session_state[kind]["status_msg"] = ""
+            st.session_state[f"_pending_sync_{kind}"] = {"edit": improved["draft"], "note": ""}
+            st.rerun()
 
 
 # -----------------------------------------------------------------------------
@@ -2854,7 +2979,7 @@ if dashboard_view in [NAV_BRAND, "🎨 Brand Voice Memory", "🎨  Brand Voice M
 
         c_card1, c_card2 = st.columns(2)
         with c_card1:
-            st.markdown(
+            render_html_block(
                 f"""
                 <div style="background: #0A1226; border: 1px solid rgba(59, 130, 246, 0.28); border-radius: 16px; padding: 1.5rem; height: 100%; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);">
                     <div style="display: flex; align-items: center; gap: 0.65rem; margin-bottom: 0.85rem;">
@@ -2862,14 +2987,13 @@ if dashboard_view in [NAV_BRAND, "🎨 Brand Voice Memory", "🎨  Brand Voice M
                         <h4 style="margin: 0; color: #FFFFFF; font-size: 1.15rem; font-weight: 700;">Brand Personality</h4>
                     </div>
                     <p style="color: #CBD5E1; line-height: 1.65; font-size: 0.98rem; margin: 0;">
-                        {current_brand.get('personality', 'Not analyzed yet')}
+                        {escape_html_text(current_brand.get('personality') or 'Not analyzed yet', preserve_newlines=True)}
                     </p>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
         with c_card2:
-            st.markdown(
+            render_html_block(
                 f"""
                 <div style="background: #0A1226; border: 1px solid rgba(59, 130, 246, 0.28); border-radius: 16px; padding: 1.5rem; height: 100%; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);">
                     <div style="display: flex; align-items: center; gap: 0.65rem; margin-bottom: 0.85rem;">
@@ -2877,17 +3001,16 @@ if dashboard_view in [NAV_BRAND, "🎨 Brand Voice Memory", "🎨  Brand Voice M
                         <h4 style="margin: 0; color: #FFFFFF; font-size: 1.15rem; font-weight: 700;">Communication Tone</h4>
                     </div>
                     <p style="color: #CBD5E1; line-height: 1.65; font-size: 0.98rem; margin: 0;">
-                        {current_brand.get('communication_tone', current_brand.get('preferred_tone', 'Not analyzed yet'))}
+                        {escape_html_text(current_brand.get('communication_tone') or current_brand.get('preferred_tone') or 'Not analyzed yet', preserve_newlines=True)}
                     </p>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
 
         st.write("")
         c_card3, c_card4 = st.columns(2)
         with c_card3:
-            st.markdown(
+            render_html_block(
                 f"""
                 <div style="background: #0A1226; border: 1px solid rgba(59, 130, 246, 0.28); border-radius: 16px; padding: 1.5rem; height: 100%; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);">
                     <div style="display: flex; align-items: center; gap: 0.65rem; margin-bottom: 0.85rem;">
@@ -2895,14 +3018,13 @@ if dashboard_view in [NAV_BRAND, "🎨 Brand Voice Memory", "🎨  Brand Voice M
                         <h4 style="margin: 0; color: #FFFFFF; font-size: 1.15rem; font-weight: 700;">Signature Vocabulary</h4>
                     </div>
                     <p style="color: #CBD5E1; line-height: 1.65; font-size: 0.98rem; margin: 0;">
-                        {current_brand.get('vocabulary', 'Not analyzed yet')}
+                        {escape_html_text(current_brand.get('vocabulary') or 'Not analyzed yet', preserve_newlines=True)}
                     </p>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
         with c_card4:
-            st.markdown(
+            render_html_block(
                 f"""
                 <div style="background: #0A1226; border: 1px solid rgba(59, 130, 246, 0.28); border-radius: 16px; padding: 1.5rem; height: 100%; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);">
                     <div style="display: flex; align-items: center; gap: 0.65rem; margin-bottom: 0.85rem;">
@@ -2910,15 +3032,14 @@ if dashboard_view in [NAV_BRAND, "🎨 Brand Voice Memory", "🎨  Brand Voice M
                         <h4 style="margin: 0; color: #FFFFFF; font-size: 1.15rem; font-weight: 700;">Preferred Expressions</h4>
                     </div>
                     <p style="color: #CBD5E1; line-height: 1.65; font-size: 0.98rem; margin: 0;">
-                        {current_brand.get('preferred_expressions', 'Not analyzed yet')}
+                        {escape_html_text(current_brand.get('preferred_expressions') or 'Not analyzed yet', preserve_newlines=True)}
                     </p>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
 
         st.write("")
-        st.markdown(
+        render_html_block(
             f"""
             <div style="background: radial-gradient(circle at 50% 20%, rgba(30, 58, 138, 0.35) 0%, #0E1528 100%); border: 1px solid rgba(59, 130, 246, 0.3); border-radius: 16px; padding: 1.6rem;">
                 <div style="display: flex; align-items: center; gap: 0.65rem; margin-bottom: 0.85rem;">
@@ -2926,11 +3047,10 @@ if dashboard_view in [NAV_BRAND, "🎨 Brand Voice Memory", "🎨  Brand Voice M
                     <h4 style="margin: 0; color: #FFFFFF; font-size: 1.15rem;">Cognitive Brand Voice Directive</h4>
                 </div>
                 <p style="color: #E2E8F0; line-height: 1.7; font-size: 0.98rem; margin: 0;">
-                    {current_brand.get('voice_summary', 'No summary generated yet.')}
+                    {escape_html_text(current_brand.get('voice_summary') or 'No summary generated yet.', preserve_newlines=True)}
                 </p>
             </div>
-            """,
-            unsafe_allow_html=True,
+            """
         )
 
         st.write("")
@@ -2964,14 +3084,12 @@ elif dashboard_view in [NAV_POST, "✍️ Draft a Post"]:
         unsafe_allow_html=True,
     )
     user_email = st.session_state.get("profile", {}).get("email", "default")
-    if f"brand_profile_{user_email}" not in st.session_state:
-        st.session_state[f"brand_profile_{user_email}"] = agent.get_brand_profile(user_email)
-    active_brand = st.session_state[f"brand_profile_{user_email}"]
+    active_brand = agent.get_brand_profile(user_email)
 
     if active_brand and active_brand.get("brand_name"):
         st.info(f"✨ **Active Brand Voice:** `{active_brand['brand_name']}` ({active_brand.get('industry', 'General')}) · **Tone:** {active_brand.get('communication_tone', active_brand.get('preferred_tone', ''))}")
     else:
-        st.caption("💡 _Tip: Configure your Brand Voice Memory under Home to generate posts tailored to your exact brand identity._")
+        st.caption("💡 _Tip: Configure your Brand Voice Memory under **Brand Voice Memory** in the sidebar to generate posts tailored to your exact brand identity._")
 
     # Quick topic presets for instant testing
     st.markdown('<div style="font-size: 0.85rem; color: #94A3B8; margin-bottom: 0.4rem; font-weight: 600;">⚡ Quick Topic Ideas:</div>', unsafe_allow_html=True)
@@ -2995,20 +3113,18 @@ elif dashboard_view in [NAV_POST, "✍️ Draft a Post"]:
 
     st.write("")
 
-    if "post_topic" not in st.session_state:
-        st.session_state.post_topic = "Launching our new clothing store"
+    platforms = ["Instagram", "Twitter", "LinkedIn", "Facebook", "Reddit"]
+    if st.session_state.get("post_platform") not in platforms:
+        st.session_state["post_platform"] = "Instagram"
+    st.session_state.setdefault("post_topic", "Launching our new clothing store")
 
     c_plat, c_top = st.columns([1, 3])
     with c_plat:
-        platforms = ["Instagram", "Twitter", "LinkedIn"]
-        cur_plat = st.session_state.get("post_platform", "Instagram")
-        plat_idx = platforms.index(cur_plat) if cur_plat in platforms else 0
-        post_platform = st.selectbox("Platform", platforms, index=plat_idx, key="post_platform")
+        post_platform = st.selectbox("Platform", platforms, key="post_platform")
     with c_top:
         post_topic = st.text_input(
             "Topic / Angle",
             placeholder="Enter any topic or angle...",
-            value=st.session_state.post_topic,
             help="Enter any topic, idea, event, product, or subject you want to write about.",
             key="post_topic",
         )
@@ -3016,8 +3132,41 @@ elif dashboard_view in [NAV_POST, "✍️ Draft a Post"]:
     draft_ui(
         "post",
         lambda use_memory: agent.draft_post(post_platform, post_topic, use_memory, user_email=user_email),
-        post_topic,
+        topic_value=post_topic,
+        platform_value=post_platform,
+        user_email=user_email,
     )
+
+    st.write("")
+    with st.expander("📜 Approved & Rejected Post History (Saved in SQLite Database)"):
+        post_history = agent.get_saved_post_feedback(user_email, limit=8)
+        if not post_history:
+            st.caption("No approved or rejected posts recorded yet.")
+        else:
+            for item in post_history:
+                dec = (item.get("decision") or "approved").lower()
+                badge_bg = "rgba(16, 185, 129, 0.2)" if dec in ("approved", "edited") else "rgba(239, 68, 68, 0.2)"
+                badge_fg = "#34D399" if dec in ("approved", "edited") else "#F87171"
+                badge_lbl = "✅ APPROVED" if dec == "approved" else ("✏️ EDITED & APPROVED" if dec == "edited" else "❌ REJECTED")
+                note_html = (
+                    f"<div style='color:#FCD34D;font-size:0.84rem;margin-top:0.4rem;'><strong>Note:</strong> {escape_html_text(item.get('feedback_note'))}</div>"
+                    if item.get("feedback_note")
+                    else ""
+                )
+                render_html_block(
+                    f"""
+                    <div style="background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; padding: 0.9rem 1.1rem; margin-bottom: 0.75rem;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.4rem;">
+                            <span style="font-weight: 700; color: #FFFFFF;">{escape_html_text(item.get('platform', 'Social'))} · <span style="color: #94A3B8; font-weight: 500;">{escape_html_text(item.get('topic') or 'Custom topic')}</span></span>
+                            <span style="background: {badge_bg}; color: {badge_fg}; font-size: 0.76rem; font-weight: 700; padding: 0.15rem 0.55rem; border-radius: 9999px;">
+                                {badge_lbl}
+                            </span>
+                        </div>
+                        <div style="color: #E2E8F0; font-size: 0.9rem; line-height: 1.55;">{escape_html_text(item.get('final_draft') or item.get('original_draft', ''), preserve_newlines=True)}</div>
+                        {note_html}
+                    </div>
+                    """
+                )
 
 
 # -----------------------------------------------------------------------------
@@ -3042,84 +3191,89 @@ elif dashboard_view in [NAV_REPLIES, "🎭 Emotion-Aware Replies", "💬 Reply t
 
     # Active Brand Voice Notice
     if active_brand and active_brand.get("brand_name"):
-        st.markdown(
+        render_html_block(
             f"""
             <div style="background: rgba(139, 92, 246, 0.12); border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 12px; padding: 0.85rem 1.2rem; margin-bottom: 1.2rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.6rem;">
                 <div>
                     <span style="font-weight: 700; color: #FFFFFF;">✨ Active Brand Voice:</span>
-                    <span style="color: #A78BFA; font-weight: 600;">{active_brand['brand_name']}</span>
-                    <span style="color: #94A3B8; font-size: 0.88rem;">({active_brand.get('industry', 'General')})</span>
+                    <span style="color: #A78BFA; font-weight: 600;">{escape_html_text(active_brand['brand_name'])}</span>
+                    <span style="color: #94A3B8; font-size: 0.88rem;">({escape_html_text(active_brand.get('industry', 'General'))})</span>
                 </div>
                 <div style="color: #94A3B8; font-size: 0.85rem;">
-                    <strong>Tone:</strong> {active_brand.get('communication_tone') or active_brand.get('preferred_tone', 'Warm & engaging')}
+                    <strong>Tone:</strong> {escape_html_text(active_brand.get('communication_tone') or active_brand.get('preferred_tone', 'Warm & engaging'))}
                 </div>
             </div>
-            """,
-            unsafe_allow_html=True,
+            """
         )
     else:
         st.caption("💡 _Tip: Configure your Brand Voice Memory in the sidebar to have all three responses automatically embody your authentic brand style._")
 
-    # Quick test sample presets
+    # Quick test sample presets (update widget keys directly so UI reflects preset immediately)
     st.markdown('<div style="font-size: 0.85rem; color: #94A3B8; margin-bottom: 0.4rem; font-weight: 600;">⚡ Quick Test Samples:</div>', unsafe_allow_html=True)
     q_col1, q_col2, q_col3, q_col4 = st.columns(4)
     if q_col1.button("😤 Late Order Delivery", use_container_width=True, key="preset_late"):
-        st.session_state.ea_comment = "Ordered again and it's late AGAIN. Seriously frustrated with this service!"
-        st.session_state.ea_platform = "Instagram"
-        st.session_state.ea_commenter = "@alex_k"
+        st.session_state.ea_comment_area = "Ordered again and it's late AGAIN. Seriously frustrated with this service!"
+        st.session_state.ea_platform_select = "Instagram"
+        st.session_state.ea_commenter_input = "@alex_k"
         st.session_state.pop("ea_result", None)
         st.session_state.pop("ea_analysis", None)
         st.rerun()
     if q_col2.button("😍 Product Praise", use_container_width=True, key="preset_praise"):
-        st.session_state.ea_comment = "Just received my package today and honestly blown away by the quality! You gained a customer for life."
-        st.session_state.ea_platform = "X"
-        st.session_state.ea_commenter = "@creator_sam"
+        st.session_state.ea_comment_area = "Just received my package today and honestly blown away by the quality! You gained a customer for life."
+        st.session_state.ea_platform_select = "X"
+        st.session_state.ea_commenter_input = "@creator_sam"
         st.session_state.pop("ea_result", None)
         st.session_state.pop("ea_analysis", None)
         st.rerun()
     if q_col3.button("🤔 Pricing Question", use_container_width=True, key="preset_price"):
-        st.session_state.ea_comment = "Looks interesting, but is this suitable for small bootstrap teams or is the pricing geared only toward enterprise?"
-        st.session_state.ea_platform = "LinkedIn"
-        st.session_state.ea_commenter = "Marcus Vance"
+        st.session_state.ea_comment_area = "Looks interesting, but is this suitable for small bootstrap teams or is the pricing geared only toward enterprise?"
+        st.session_state.ea_platform_select = "LinkedIn"
+        st.session_state.ea_commenter_input = "Marcus Vance"
         st.session_state.pop("ea_result", None)
         st.session_state.pop("ea_analysis", None)
         st.rerun()
     if q_col4.button("💡 Feature Request", use_container_width=True, key="preset_feature"):
-        st.session_state.ea_comment = "Any plans to add multi-user workspace permissions and export to CSV? Would make this a 10/10 for our agency."
-        st.session_state.ea_platform = "Reddit"
-        st.session_state.ea_commenter = "u/dev_mark"
+        st.session_state.ea_comment_area = "Any plans to add multi-user workspace permissions and export to CSV? Would make this a 10/10 for our agency."
+        st.session_state.ea_platform_select = "Reddit"
+        st.session_state.ea_commenter_input = "u/dev_mark"
         st.session_state.pop("ea_result", None)
         st.session_state.pop("ea_analysis", None)
         st.rerun()
 
     st.write("")
 
+    platforms = ["Instagram", "LinkedIn", "Facebook", "X", "Reddit"]
+    if st.session_state.get("ea_platform_select") not in platforms:
+        st.session_state["ea_platform_select"] = "Instagram"
+    st.session_state.setdefault("ea_commenter_input", "@arjun_k")
+    st.session_state.setdefault(
+        "ea_comment_area",
+        "Ordered again and it's late AGAIN. Seriously frustrated with this service!",
+    )
+
     # Inputs Layout
     inp_c1, inp_c2 = st.columns([1.3, 2.7])
     with inp_c1:
-        platforms = ["Instagram", "LinkedIn", "Facebook", "X", "Reddit"]
-        cur_plat = st.session_state.get("ea_platform", "Instagram")
-        plat_idx = platforms.index(cur_plat) if cur_plat in platforms else 0
-        selected_platform = st.selectbox("Target Social Platform *", platforms, index=plat_idx, key="ea_platform_select")
-        st.session_state.ea_platform = selected_platform
-
+        selected_platform = st.selectbox("Target Social Platform *", platforms, key="ea_platform_select")
         commenter_handle = st.text_input(
             "Commenter Username / Handle (Optional)",
-            value=st.session_state.get("ea_commenter", "@arjun_k"),
             placeholder="e.g. @sarah_m, u/techlead",
             key="ea_commenter_input",
         )
-        st.session_state.ea_commenter = commenter_handle
 
     with inp_c2:
         comment_text = st.text_area(
             "Social Media Comment *",
-            value=st.session_state.get("ea_comment", "Ordered again and it's late AGAIN. Seriously frustrated with this service!"),
             height=125,
             placeholder="Paste or type any social media comment, question, complaint, or review...",
             key="ea_comment_area",
         )
-        st.session_state.ea_comment = comment_text
+
+    def _clear_ea_inputs():
+        st.session_state.ea_comment_area = ""
+        st.session_state.ea_commenter_input = ""
+        st.session_state.pop("ea_result", None)
+        st.session_state.pop("ea_analysis", None)
 
     # Action Toolbar
     act_col1, act_col2, act_col3, act_col4 = st.columns([1.4, 1.6, 1.2, 1.0])
@@ -3130,15 +3284,7 @@ elif dashboard_view in [NAV_REPLIES, "🎭 Emotion-Aware Replies", "💬 Reply t
     with act_col3:
         btn_regenerate = st.button("🔄 Regenerate", key="btn_ea_regen", use_container_width=True)
     with act_col4:
-        btn_clear = st.button("🧹 Clear", key="btn_ea_clear", use_container_width=True)
-
-    # Clear Action
-    if btn_clear:
-        st.session_state.ea_comment = ""
-        st.session_state.ea_commenter = ""
-        st.session_state.pop("ea_result", None)
-        st.session_state.pop("ea_analysis", None)
-        st.rerun()
+        st.button("🧹 Clear", key="btn_ea_clear", use_container_width=True, on_click=_clear_ea_inputs)
 
     # Analyze Action
     if btn_analyze:
@@ -3202,54 +3348,50 @@ elif dashboard_view in [NAV_REPLIES, "🎭 Emotion-Aware Replies", "💬 Reply t
         # 4 Indicators Grid
         ind_c1, ind_c2, ind_c3, ind_c4 = st.columns(4)
         with ind_c1:
-            st.markdown(
+            render_html_block(
                 f"""
                 <div style="background: var(--card); border: 1px solid var(--card-border); border-radius: 14px; padding: 1.1rem; text-align: center;">
                     <div style="color: #94A3B8; font-size: 0.8rem; text-transform: uppercase; font-weight: 700; letter-spacing: 0.05em; margin-bottom: 0.4rem;">Detected Emotion</div>
                     <div style="font-size: 1.35rem; font-weight: 800; color: #FFFFFF; display: flex; align-items: center; justify-content: center; gap: 0.4rem;">
                         <span>{em_icon}</span>
-                        <span>{emotion_val}</span>
+                        <span>{escape_html_text(emotion_val)}</span>
                     </div>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
         with ind_c2:
-            st.markdown(
+            render_html_block(
                 f"""
                 <div style="background: var(--card); border: 1px solid var(--card-border); border-radius: 14px; padding: 1.1rem; text-align: center;">
                     <div style="color: #94A3B8; font-size: 0.8rem; text-transform: uppercase; font-weight: 700; letter-spacing: 0.05em; margin-bottom: 0.4rem;">Sentiment Polar</div>
                     <div style="display: inline-flex; align-items: center; gap: 0.35rem; background: {sent_bg}; border: 1px solid {sent_color}; color: {sent_color}; font-size: 1.05rem; font-weight: 800; padding: 0.35rem 0.9rem; border-radius: 9999px;">
                         <span>{sent_icon}</span>
-                        <span>{sentiment_val}</span>
+                        <span>{escape_html_text(sentiment_val)}</span>
                     </div>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
         with ind_c3:
-            st.markdown(
+            render_html_block(
                 f"""
                 <div style="background: var(--card); border: 1px solid var(--card-border); border-radius: 14px; padding: 1.1rem;">
                     <div style="color: #94A3B8; font-size: 0.8rem; text-transform: uppercase; font-weight: 700; letter-spacing: 0.05em; margin-bottom: 0.25rem;">User Intention</div>
                     <div style="color: #E2E8F0; font-size: 0.92rem; font-weight: 600; line-height: 1.4;">
-                        🎯 {analysis.get('intent', 'General communication')}
+                        🎯 {escape_html_text(analysis.get('intent', 'General communication'))}
                     </div>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
         with ind_c4:
-            st.markdown(
+            render_html_block(
                 f"""
                 <div style="background: var(--card); border: 1px solid var(--card-border); border-radius: 14px; padding: 1.1rem;">
                     <div style="color: #94A3B8; font-size: 0.8rem; text-transform: uppercase; font-weight: 700; letter-spacing: 0.05em; margin-bottom: 0.25rem;">Core Requirement</div>
                     <div style="color: #E2E8F0; font-size: 0.92rem; font-weight: 600; line-height: 1.4;">
-                        📌 {analysis.get('requirement', 'Constructive reply')}
+                        📌 {escape_html_text(analysis.get('requirement', 'Constructive reply'))}
                     </div>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
 
         # Context summary line
@@ -3260,97 +3402,101 @@ elif dashboard_view in [NAV_REPLIES, "🎭 Emotion-Aware Replies", "💬 Reply t
     result = st.session_state.get("ea_result")
     if result and not result.get("error"):
         st.write("")
-        st.markdown(f"#### 📬 Tailored Responses for **{selected_platform}**")
-        st.caption("Review the three distinct communication styles below. Click **Copy Response** to use immediately, or log to memory bank.")
+        display_platform = result.get("platform") or selected_platform
+        st.markdown(f"#### 📬 Tailored Responses for **{display_platform}**")
+        st.caption("Review the three distinct communication styles below. Click **Copy Response** to copy to clipboard, or log to memory bank.")
 
         r_card1, r_card2, r_card3 = st.columns(3)
 
         # 1. Friendly Response Card
         with r_card1:
-            friendly_text = result.get("friendly_response", "").strip()
-            st.markdown(
-                """
-                <div style="background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 16px; padding: 1.25rem 1.4rem; height: 100%; box-shadow: 0 8px 24px rgba(0,0,0,0.2);">
+            friendly_text = (result.get("friendly_response") or "").strip()
+            render_html_block(
+                f"""
+                <div style="background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 16px; padding: 1.25rem 1.4rem; box-shadow: 0 8px 24px rgba(0,0,0,0.2);">
                     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">
                         <span style="background: rgba(59, 130, 246, 0.2); color: #93C5FD; font-size: 0.78rem; font-weight: 800; padding: 0.25rem 0.65rem; border-radius: 9999px;">
                             😊 FRIENDLY
                         </span>
-                        <span style="font-size: 0.8rem; color: #CBD5E1; font-weight: 500;">Warm & Engaging</span>
+                        <span style="font-size: 0.8rem; color: #CBD5E1; font-weight: 500;">Warm &amp; Engaging</span>
                     </div>
-                    <div style="color: #F8FAFC; line-height: 1.65; font-size: 0.96rem; min-height: 140px; margin-bottom: 0.85rem;">
-                """ + friendly_text.replace("\n", "<br>") + """
+                    <div style="color: #F8FAFC; line-height: 1.65; font-size: 0.96rem; min-height: 140px; margin-bottom: 0.25rem;">
+                        {escape_html_text(friendly_text, preserve_newlines=True)}
                     </div>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
             st.code(friendly_text, language=None)
             fc1, fc2 = st.columns([1.2, 1])
             with fc1:
-                if st.button("📋 Copy Response", key="copy_friendly", use_container_width=True):
-                    st.toast("Friendly response copied to view!")
+                render_copy_button(friendly_text, "copy_friendly")
             with fc2:
                 if st.button("🧠 Save to Memory", key="mem_friendly", use_container_width=True):
-                    agent.remember_interaction(selected_platform, commenter_handle, comment_text, friendly_text, analysis.get("sentiment", "positive"))
-                    st.success("Saved to agent memory!")
+                    saved = agent.remember_interaction(display_platform, commenter_handle, comment_text, friendly_text, analysis.get("sentiment", "positive"))
+                    if saved is None:
+                        st.info("Noted in session (Hindsight memory offline).")
+                    else:
+                        st.success("Saved to agent memory!")
 
         # 2. Professional Response Card
         with r_card2:
-            prof_text = result.get("professional_response", "").strip()
-            st.markdown(
-                """
-                <div style="background: rgba(139, 92, 246, 0.08); border: 1px solid rgba(139, 92, 246, 0.35); border-radius: 16px; padding: 1.25rem 1.4rem; height: 100%; box-shadow: 0 8px 24px rgba(0,0,0,0.2);">
+            prof_text = (result.get("professional_response") or "").strip()
+            render_html_block(
+                f"""
+                <div style="background: rgba(139, 92, 246, 0.08); border: 1px solid rgba(139, 92, 246, 0.35); border-radius: 16px; padding: 1.25rem 1.4rem; box-shadow: 0 8px 24px rgba(0,0,0,0.2);">
                     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">
                         <span style="background: rgba(139, 92, 246, 0.2); color: #C4B5FD; font-size: 0.78rem; font-weight: 800; padding: 0.25rem 0.65rem; border-radius: 9999px;">
                             💼 PROFESSIONAL
                         </span>
-                        <span style="font-size: 0.8rem; color: #CBD5E1; font-weight: 500;">Polished & Solution-Driven</span>
+                        <span style="font-size: 0.8rem; color: #CBD5E1; font-weight: 500;">Polished &amp; Solution-Driven</span>
                     </div>
-                    <div style="color: #F8FAFC; line-height: 1.65; font-size: 0.96rem; min-height: 140px; margin-bottom: 0.85rem;">
-                """ + prof_text.replace("\n", "<br>") + """
+                    <div style="color: #F8FAFC; line-height: 1.65; font-size: 0.96rem; min-height: 140px; margin-bottom: 0.25rem;">
+                        {escape_html_text(prof_text, preserve_newlines=True)}
                     </div>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
             st.code(prof_text, language=None)
             pc1, pc2 = st.columns([1.2, 1])
             with pc1:
-                if st.button("📋 Copy Response", key="copy_prof", use_container_width=True):
-                    st.toast("Professional response copied to view!")
+                render_copy_button(prof_text, "copy_prof")
             with pc2:
                 if st.button("🧠 Save to Memory", key="mem_prof", use_container_width=True):
-                    agent.remember_interaction(selected_platform, commenter_handle, comment_text, prof_text, analysis.get("sentiment", "neutral"))
-                    st.success("Saved to agent memory!")
+                    saved = agent.remember_interaction(display_platform, commenter_handle, comment_text, prof_text, analysis.get("sentiment", "neutral"))
+                    if saved is None:
+                        st.info("Noted in session (Hindsight memory offline).")
+                    else:
+                        st.success("Saved to agent memory!")
 
         # 3. Empathetic Response Card
         with r_card3:
-            empathy_text = result.get("empathetic_response", "").strip()
-            st.markdown(
-                """
-                <div style="background: rgba(236, 72, 153, 0.08); border: 1px solid rgba(236, 72, 153, 0.35); border-radius: 16px; padding: 1.25rem 1.4rem; height: 100%; box-shadow: 0 8px 24px rgba(0,0,0,0.2);">
+            empathy_text = (result.get("empathetic_response") or "").strip()
+            render_html_block(
+                f"""
+                <div style="background: rgba(236, 72, 153, 0.08); border: 1px solid rgba(236, 72, 153, 0.35); border-radius: 16px; padding: 1.25rem 1.4rem; box-shadow: 0 8px 24px rgba(0,0,0,0.2);">
                     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">
                         <span style="background: rgba(236, 72, 153, 0.2); color: #F472B6; font-size: 0.78rem; font-weight: 800; padding: 0.25rem 0.65rem; border-radius: 9999px;">
                             ❤️ EMPATHETIC
                         </span>
                         <span style="font-size: 0.8rem; color: #CBD5E1; font-weight: 500;">High Emotional IQ</span>
                     </div>
-                    <div style="color: #F8FAFC; line-height: 1.65; font-size: 0.96rem; min-height: 140px; margin-bottom: 0.85rem;">
-                """ + empathy_text.replace("\n", "<br>") + """
+                    <div style="color: #F8FAFC; line-height: 1.65; font-size: 0.96rem; min-height: 140px; margin-bottom: 0.25rem;">
+                        {escape_html_text(empathy_text, preserve_newlines=True)}
                     </div>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
             st.code(empathy_text, language=None)
             ec1, ec2 = st.columns([1.2, 1])
             with ec1:
-                if st.button("📋 Copy Response", key="copy_empathy", use_container_width=True):
-                    st.toast("Empathetic response copied to view!")
+                render_copy_button(empathy_text, "copy_empathy")
             with ec2:
                 if st.button("🧠 Save to Memory", key="mem_empathy", use_container_width=True):
-                    agent.remember_interaction(selected_platform, commenter_handle, comment_text, empathy_text, analysis.get("sentiment", "empathetic"))
-                    st.success("Saved to agent memory!")
+                    saved = agent.remember_interaction(display_platform, commenter_handle, comment_text, empathy_text, analysis.get("sentiment", "empathetic"))
+                    if saved is None:
+                        st.info("Noted in session (Hindsight memory offline).")
+                    else:
+                        st.success("Saved to agent memory!")
 
         st.caption(f"💾 *Responses automatically saved to SQLite (`socialspark.db`, record #{result.get('saved_id')}).*")
 
@@ -3362,30 +3508,29 @@ elif dashboard_view in [NAV_REPLIES, "🎭 Emotion-Aware Replies", "💬 Reply t
             st.caption("No saved responses yet in this session.")
         else:
             for rec in saved_records:
-                st.markdown(
+                render_html_block(
                     f"""
                     <div style="background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; padding: 1rem 1.2rem; margin-bottom: 0.85rem;">
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.4rem;">
-                            <span style="font-weight: 700; color: #FFFFFF;">{rec.get('platform', 'Social')} · <span style="color: #94A3B8;">{rec.get('commenter') or 'User'}</span></span>
+                            <span style="font-weight: 700; color: #FFFFFF;">{escape_html_text(rec.get('platform', 'Social'))} · <span style="color: #94A3B8;">{escape_html_text(rec.get('commenter') or 'User')}</span></span>
                             <span style="background: rgba(139, 92, 246, 0.2); color: #C4B5FD; font-size: 0.78rem; font-weight: 700; padding: 0.15rem 0.55rem; border-radius: 9999px;">
-                                {rec.get('emotion', 'Neutral')} ({rec.get('sentiment', 'Neutral')})
+                                {escape_html_text(rec.get('emotion', 'Neutral'))} ({escape_html_text(rec.get('sentiment', 'Neutral'))})
                             </span>
                         </div>
-                        <div style="color: #CBD5E1; font-style: italic; font-size: 0.92rem; margin-bottom: 0.6rem;">"{rec.get('comment')}"</div>
+                        <div style="color: #CBD5E1; font-style: italic; font-size: 0.92rem; margin-bottom: 0.6rem;">"{escape_html_text(rec.get('comment', ''), preserve_newlines=True)}"</div>
                         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0.6rem; font-size: 0.86rem;">
                             <div style="background: rgba(59, 130, 246, 0.08); padding: 0.6rem; border-radius: 8px; color: #E2E8F0;">
-                                <strong>Friendly:</strong> {rec.get('friendly_response')}
+                                <strong>Friendly:</strong> {escape_html_text(rec.get('friendly_response', ''), preserve_newlines=True)}
                             </div>
                             <div style="background: rgba(139, 92, 246, 0.08); padding: 0.6rem; border-radius: 8px; color: #E2E8F0;">
-                                <strong>Professional:</strong> {rec.get('professional_response')}
+                                <strong>Professional:</strong> {escape_html_text(rec.get('professional_response', ''), preserve_newlines=True)}
                             </div>
                             <div style="background: rgba(236, 72, 153, 0.08); padding: 0.6rem; border-radius: 8px; color: #E2E8F0;">
-                                <strong>Empathetic:</strong> {rec.get('empathetic_response')}
+                                <strong>Empathetic:</strong> {escape_html_text(rec.get('empathetic_response', ''), preserve_newlines=True)}
                             </div>
                         </div>
                     </div>
-                    """,
-                    unsafe_allow_html=True,
+                    """
                 )
 
 
@@ -3419,26 +3564,26 @@ elif dashboard_view in [NAV_LEARNED, "🧠 What the Agent Learned"]:
                 st.rerun()
 
     if st.session_state.get("audience_insights"):
-        st.markdown(
-            f"""
-            <div style="background: rgba(139, 92, 246, 0.1); border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 16px; padding: 1.5rem; margin-top: 1rem; margin-bottom: 1.5rem; box-shadow: 0 8px 24px rgba(0,0,0,0.25);">
-                <div style="display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.85rem;">
-                    <span style="font-size: 1.4rem;">🔍</span>
-                    <h4 style="margin: 0; color: #FFFFFF; font-size: 1.15rem;">Audience Intelligence Synthesis</h4>
-                </div>
-                <div style="color: #CBD5E1; line-height: 1.7; font-size: 0.95rem;">
-                    {st.session_state.audience_insights.replace(chr(10), '<br>')}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+        insights_text = st.session_state.audience_insights
+        if insights_text.startswith("[LLM"):
+            st.error(insights_text)
+        else:
+            with st.container(border=True):
+                render_html_block(
+                    """
+                    <div style="display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.35rem;">
+                        <span style="font-size: 1.4rem;">🔍</span>
+                        <h4 style="margin: 0; color: #FFFFFF; font-size: 1.15rem;">Audience Intelligence Synthesis</h4>
+                    </div>
+                    """
+                )
+                st.markdown(insights_text)
 
     st.divider()
     st.subheader("Log a new post's results")
     st.caption("Record performance metrics so the AI agent learns which formats and topics work best.")
     with st.form("perf"):
-        result_platform = st.selectbox("Platform", ["Instagram", "Twitter", "LinkedIn"], key="pl")
+        result_platform = st.selectbox("Platform", ["Instagram", "Twitter", "LinkedIn", "Facebook", "Reddit"], key="pl")
         text = st.text_input("Post text", placeholder="Paste the posted caption, tweet, or article snippet...")
         likes_column, comments_column, shares_column = st.columns(3)
         likes = likes_column.number_input("Likes", min_value=0, value=0)

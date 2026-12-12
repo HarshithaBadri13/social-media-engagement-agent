@@ -6,6 +6,8 @@ from backend.database import (
     reset_brand_profile,
     save_emotion_reply,
     get_saved_emotion_replies,
+    save_post_feedback,
+    get_saved_post_feedback,
 )
 
 __all__ = [
@@ -15,4 +17,6 @@ __all__ = [
     "reset_brand_profile",
     "save_emotion_reply",
     "get_saved_emotion_replies",
+    "save_post_feedback",
+    "get_saved_post_feedback",
 ]

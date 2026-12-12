@@ -10,7 +10,7 @@ DB_PATH = Path(__file__).resolve().parent / "socialspark.db"
 
 def get_connection():
     """Get a connection to the SQLite database."""
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(DB_PATH), timeout=10.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -54,6 +54,20 @@ def init_db():
                 professional_response TEXT,
                 empathetic_response TEXT,
                 brand_name TEXT,
+                created_at TEXT
+            );
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS post_feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_email TEXT,
+                platform TEXT,
+                topic TEXT,
+                original_draft TEXT,
+                final_draft TEXT,
+                decision TEXT,
+                feedback_note TEXT,
+                hindsight_saved INTEGER DEFAULT 0,
                 created_at TEXT
             );
         """)
@@ -194,6 +208,51 @@ def get_saved_emotion_replies(user_email: str = "default", limit: int = 10) -> l
         cursor = conn.cursor()
         cursor.execute("""
             SELECT * FROM emotion_replies
+            WHERE user_email = ? OR user_email = 'default'
+            ORDER BY id DESC
+            LIMIT ?
+        """, (user_email, limit))
+        rows = cursor.fetchall()
+        return [dict(row) for row in rows]
+
+
+def save_post_feedback(data: dict, user_email: str = "default") -> int:
+    """Save a post draft approval, edit, or rejection decision to SQLite."""
+    init_db()
+    user_email = (user_email or "default").strip().lower()
+    now_str = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO post_feedback (
+                user_email, platform, topic, original_draft, final_draft,
+                decision, feedback_note, hindsight_saved, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            user_email,
+            data.get("platform", "Instagram"),
+            data.get("topic", ""),
+            data.get("original_draft", ""),
+            data.get("final_draft", ""),
+            data.get("decision", "approved"),
+            data.get("feedback_note", ""),
+            1 if data.get("hindsight_saved") else 0,
+            now_str,
+        ))
+        conn.commit()
+        return cursor.lastrowid
+
+
+def get_saved_post_feedback(user_email: str = "default", limit: int = 10) -> list[dict]:
+    """Retrieve recent post approval/rejection records from SQLite."""
+    init_db()
+    user_email = (user_email or "default").strip().lower()
+
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM post_feedback
             WHERE user_email = ? OR user_email = 'default'
             ORDER BY id DESC
             LIMIT ?

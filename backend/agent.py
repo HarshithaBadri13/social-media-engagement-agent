@@ -17,6 +17,8 @@ try:
         reset_brand_profile,
         save_emotion_reply,
         get_saved_emotion_replies,
+        save_post_feedback,
+        get_saved_post_feedback,
     )
 except ImportError:
     try:
@@ -26,6 +28,8 @@ except ImportError:
             reset_brand_profile,
             save_emotion_reply,
             get_saved_emotion_replies,
+            save_post_feedback,
+            get_saved_post_feedback,
         )
     except ImportError:
         def get_brand_profile(user_email: str = "default"):
@@ -38,49 +42,128 @@ except ImportError:
             return 1
         def get_saved_emotion_replies(user_email: str = "default", limit: int = 20):
             return []
+        def save_post_feedback(data: dict, user_email: str = "default"):
+            return 1
+        def get_saved_post_feedback(user_email: str = "default", limit: int = 20):
+            return []
+
+import atexit
+import threading
 
 ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
-load_dotenv(ENV_PATH)
-BANK = os.getenv("BANK_ID", "socialspark-agent")
+_env_lock = threading.Lock()
+_env_mtime = None
 
-_configured_models = [os.getenv("LLM_MODEL"), os.getenv("LLM_FALLBACK_MODEL")]
+
+def _refresh_env():
+    """Load .env when present and modified, in a thread-safe manner."""
+    global _env_mtime
+    if not ENV_PATH.exists():
+        return
+    with _env_lock:
+        try:
+            mtime = ENV_PATH.stat().st_mtime
+        except OSError:
+            return
+        if _env_mtime != mtime:
+            load_dotenv(ENV_PATH, override=True)
+            _env_mtime = mtime
+
+
+def _get_setting(key: str, default: str = "") -> str:
+    """Read configuration from environment variables, .env, or Streamlit secrets."""
+    _refresh_env()
+    val = os.getenv(key)
+    if val is not None and str(val).strip():
+        return str(val).strip()
+    try:
+        import streamlit as st
+        if hasattr(st, "secrets") and key in st.secrets:
+            secret_val = st.secrets[key]
+            if secret_val is not None and str(secret_val).strip():
+                return str(secret_val).strip()
+    except Exception:
+        pass
+    return default
+
+
+_refresh_env()
+BANK = _get_setting("BANK_ID", "socialspark-agent")
+
+_configured_models = [_get_setting("LLM_MODEL"), _get_setting("LLM_FALLBACK_MODEL")]
 _standard_models = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
 MODELS = [m for m in _configured_models if m] + [m for m in _standard_models if m not in _configured_models]
 
-memory = Hindsight(base_url=os.getenv("HINDSIGHT_URL", "http://localhost:8888"),
-                   api_key=os.getenv("HINDSIGHT_API_KEY") or None)
+memory = None
 llm = None
 openai_client = None
-MEMORY_TIMEOUT_SECONDS = 6
+MEMORY_TIMEOUT_SECONDS = 8
+REFLECT_TIMEOUT_SECONDS = 18
 
 # Dedicated persistent event loop worker for Hindsight to maintain alive sessions and connection pooling
-import threading
 _memory_loop = None
 _memory_thread = None
 _memory_client = None
+_memory_client_cfg = None
 _memory_lock = threading.Lock()
 _recall_cache = {}
+_llm_lock = threading.Lock()
+
 
 def clear_recall_cache():
     global _recall_cache
     _recall_cache.clear()
 
+
+def _close_memory_client():
+    """Close Hindsight aiohttp session cleanly on interpreter exit."""
+    global _memory_client, _memory_loop
+    client = _memory_client
+    loop = _memory_loop
+    if client is not None and loop is not None and loop.is_running():
+        try:
+            fut = asyncio.run_coroutine_threadsafe(client.aclose(), loop)
+            fut.result(timeout=3)
+        except Exception:
+            pass
+    if loop is not None and loop.is_running():
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except Exception:
+            pass
+
+
+atexit.register(_close_memory_client)
+
+
 def _get_memory_client():
-    global _memory_loop, _memory_thread, _memory_client
+    global _memory_loop, _memory_thread, _memory_client, _memory_client_cfg
+    base_url = _get_setting("HINDSIGHT_URL", "http://localhost:8888")
+    api_key = _get_setting("HINDSIGHT_API_KEY") or None
+    cfg = (base_url, api_key)
     with _memory_lock:
+        if _memory_client is not None and _memory_client_cfg != cfg:
+            old_client = _memory_client
+            _memory_client = None
+            if _memory_loop is not None and _memory_loop.is_running():
+                try:
+                    asyncio.run_coroutine_threadsafe(old_client.aclose(), _memory_loop).result(timeout=3)
+                except Exception:
+                    pass
         if _memory_client is None:
-            _memory_loop = asyncio.new_event_loop()
-            _memory_thread = threading.Thread(target=_memory_loop.run_forever, daemon=True, name="HindsightWorker")
-            _memory_thread.start()
-            
+            if _memory_loop is None or not _memory_loop.is_running():
+                _memory_loop = asyncio.new_event_loop()
+                _memory_thread = threading.Thread(target=_memory_loop.run_forever, daemon=True, name="HindsightWorker")
+                _memory_thread.start()
+
             async def _init():
-                return Hindsight(
-                    base_url=os.getenv("HINDSIGHT_URL", "http://localhost:8888"),
-                    api_key=os.getenv("HINDSIGHT_API_KEY") or None
-                )
+                return Hindsight(base_url=base_url, api_key=api_key)
+
             fut = asyncio.run_coroutine_threadsafe(_init(), _memory_loop)
             _memory_client = fut.result(timeout=10)
+            _memory_client_cfg = cfg
     return _memory_client, _memory_loop
+
 
 BASE_SYSTEM = ("You are SocialSpark, a flexible social media engagement agent. Write "
                "concise, engaging content tailored to the user's exact topic and "
@@ -95,7 +178,7 @@ BASE_SYSTEM = ("You are SocialSpark, a flexible social media engagement agent. W
                "has asked about that brand.")
 
 
-def _memory_call(method, **kwargs):
+def _memory_call(method, timeout: float | None = None, **kwargs):
     """Run Hindsight client calls safely inside a persistent background event loop."""
     client, loop = _get_memory_client()
     if callable(method):
@@ -109,17 +192,18 @@ def _memory_call(method, **kwargs):
     else:
         raise ValueError(f"Invalid memory method: {method}")
 
+    effective_timeout = timeout if timeout is not None else MEMORY_TIMEOUT_SECONDS
     fut = asyncio.run_coroutine_threadsafe(coro, loop)
     try:
-        return fut.result(timeout=MEMORY_TIMEOUT_SECONDS)
+        return fut.result(timeout=effective_timeout)
     except TimeoutError:
         fut.cancel()
         raise TimeoutError("Hindsight request timed out")
 
 
-def _try_memory_call(method, **kwargs):
+def _try_memory_call(method, timeout: float | None = None, **kwargs):
     try:
-        res = _memory_call(method, **kwargs)
+        res = _memory_call(method, timeout=timeout, **kwargs)
         clear_recall_cache()
         return res
     except Exception:
@@ -130,30 +214,62 @@ def _text(x) -> str:
     return getattr(x, "text", None) or str(x)
 
 
+def _strip_think_tags(text: str) -> str:
+    """Remove any model reasoning <think>...</think> wrapper from output."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+def _parse_json_response(raw: str) -> dict | None:
+    """Extract and parse a JSON object from an LLM response."""
+    cleaned = _strip_think_tags(raw)
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
 _working_model = None
 _groq_clients = {}
 
-def chat(system: str, user: str, max_tokens: int = 700) -> str:
-    """Call LLM (Groq or OpenAI fallback), caching clients & models for ultra-low latency."""
-    global llm, openai_client, _working_model, _groq_clients
-    load_dotenv(ENV_PATH, override=True)
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    openai_key = (os.getenv("OPENAI_API_KEY") or os.getenv("OPENAI_ADMIN_API_KEY") or "").strip()
+
+def chat(system: str, user: str, max_tokens: int = 1200, json_mode: bool = False) -> str:
+    """Call LLM (Groq or OpenAI fallback), caching clients & models thread-safely."""
+    global _working_model
+    groq_key = _get_setting("GROQ_API_KEY")
+    openai_key = _get_setting("OPENAI_API_KEY") or _get_setting("OPENAI_ADMIN_API_KEY")
 
     # 1. Try Groq if key is present
     if groq_key:
         try:
-            if groq_key not in _groq_clients:
-                _groq_clients[groq_key] = Groq(api_key=groq_key)
-            client = _groq_clients[groq_key]
+            with _llm_lock:
+                if groq_key not in _groq_clients:
+                    _groq_clients[groq_key] = Groq(api_key=groq_key)
+                client = _groq_clients[groq_key]
+                cached_model = _working_model
 
-            configured = [m for m in [os.getenv("LLM_MODEL"), os.getenv("LLM_FALLBACK_MODEL")] if m]
-            fast_groq_defaults = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+            configured = [m for m in [_get_setting("LLM_MODEL"), _get_setting("LLM_FALLBACK_MODEL")] if m]
+            fast_groq_defaults = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
 
-            # Put last working model first for instantaneous response
             all_models = []
-            if _working_model and (_working_model in configured or _working_model in fast_groq_defaults):
-                all_models.append(_working_model)
+            if cached_model and (cached_model in configured or cached_model in fast_groq_defaults):
+                all_models.append(cached_model)
             for m in configured + fast_groq_defaults:
                 if m not in all_models:
                     all_models.append(m)
@@ -170,11 +286,21 @@ def chat(system: str, user: str, max_tokens: int = 700) -> str:
                     }
                     if max_tokens:
                         kwargs["max_tokens"] = max_tokens
-                    response = client.chat.completions.create(**kwargs)
-                    content = response.choices[0].message.content
-                    if content and content.strip():
-                        _working_model = model
-                        return content.strip()
+                    if json_mode:
+                        kwargs["response_format"] = {"type": "json_object"}
+                    try:
+                        response = client.chat.completions.create(**kwargs)
+                    except Exception as rf_err:
+                        if json_mode and "response_format" in str(rf_err).lower():
+                            kwargs.pop("response_format", None)
+                            response = client.chat.completions.create(**kwargs)
+                        else:
+                            raise
+                    content = _strip_think_tags(response.choices[0].message.content or "")
+                    if content:
+                        with _llm_lock:
+                            _working_model = model
+                        return content
                 except Exception as model_err:
                     err_str = str(model_err)
                     if "401" in err_str or "invalid_api_key" in err_str:
@@ -200,10 +326,12 @@ def chat(system: str, user: str, max_tokens: int = 700) -> str:
                     }
                     if max_tokens:
                         kwargs["max_tokens"] = max_tokens
+                    if json_mode:
+                        kwargs["response_format"] = {"type": "json_object"}
                     response = client.chat.completions.create(**kwargs)
-                    content = response.choices[0].message.content
-                    if content and content.strip():
-                        return content.strip()
+                    content = _strip_think_tags(response.choices[0].message.content or "")
+                    if content:
+                        return content
                 except Exception:
                     continue
         except Exception:
@@ -259,6 +387,14 @@ def _enforce_brand_context(response: str, user_text: str, system: str, request: 
     return re.sub(r"(?i)#?brewline\w*|coffee|espresso|latte|caffeine|brew", "", retry).strip()
 
 
+def _extract_json_field(raw: str, key: str, default: str = "") -> str:
+    """Regex fallback to extract a JSON string field when full JSON parsing fails."""
+    m = re.search(rf'"{re.escape(key)}"\s*:\s*"((?:\\.|[^"\\])*)"', raw)
+    if m:
+        return m.group(1).replace(r'\"', '"').replace(r"\n", "\n")
+    return default
+
+
 def generate_post(platform: str, topic: str) -> str:
     """Generate content for any non-empty user-supplied topic."""
     topic = topic.strip()
@@ -270,7 +406,7 @@ def generate_post(platform: str, topic: str) -> str:
     request = (f"Create a {platform} social media post for this exact user topic:\n"
                f"{topic}\n\nInclude an engaging caption, suitable hashtags, a call to "
                "action, and a suggested tone. Output only the finished content.")
-    return _enforce_brand_context(chat(system, request), topic, system, request)
+    return _enforce_brand_context(chat(system, request, max_tokens=1500), topic, system, request)
 
 
 def now() -> str:
@@ -278,7 +414,7 @@ def now() -> str:
 
 
 def remember_post(platform, text, likes, comments, shares, posted_at=None):
-    return _try_memory_call(memory.aretain, bank_id=BANK, context="post_performance",
+    return _try_memory_call("aretain", bank_id=BANK, context="post_performance",
                             timestamp=posted_at or now(),
                             content=f'{platform} post: "{text}" -> {likes} likes, '
                                     f"{comments} comments, {shares} shares.")
@@ -286,17 +422,66 @@ def remember_post(platform, text, likes, comments, shares, posted_at=None):
 
 def remember_interaction(platform, user, comment, our_reply, sentiment):
     return _try_memory_call(
-        memory.aretain, bank_id=BANK, context="community_interaction", timestamp=now(),
+        "aretain", bank_id=BANK, context="community_interaction", timestamp=now(),
         content=f'On {platform}, {user} commented: "{comment}" '
                 f'(sentiment: {sentiment}). We replied: "{our_reply}"')
 
 
-def remember_feedback(kind, draft, decision, edited=None):
-    message = f'Manager {decision} this {kind} draft: "{draft}".'
-    if edited:
-        message += f' They rewrote it as: "{edited}".'
-    return _try_memory_call(memory.aretain, bank_id=BANK, context="manager_feedback",
+def remember_feedback(kind, draft, decision, edited=None, note=None):
+    clean_draft = (draft or "").strip()
+    if not clean_draft or clean_draft.startswith(("[LLM", "[Generation", "[Memory generation", "[Please enter")):
+        return None
+    message = f'Manager {decision} this {kind} draft: "{clean_draft}".'
+    clean_edited = (edited or "").strip()
+    if (
+        clean_edited
+        and clean_edited != clean_draft
+        and not clean_edited.startswith(("[LLM", "[Generation", "[Memory generation", "[Please enter"))
+    ):
+        message += f' They rewrote it as: "{clean_edited}".'
+    if note and note.strip():
+        message += f' Manager feedback note: "{note.strip()}".'
+    return _try_memory_call("aretain", bank_id=BANK, context="manager_feedback",
                             timestamp=now(), content=message)
+
+
+def record_post_decision(
+    platform: str,
+    topic: str,
+    original_draft: str,
+    final_draft: str,
+    decision: str,
+    feedback_note: str = "",
+    user_email: str = "default",
+) -> dict:
+    """Persist a post draft approve/edit/reject decision to Hindsight memory and SQLite."""
+    clean_orig = (original_draft or "").strip()
+    clean_final = (final_draft or "").strip()
+    if not clean_orig or clean_orig.startswith(("[LLM", "[Generation", "[Memory generation", "[Please enter")):
+        return {"error": "Cannot record feedback for an invalid or error draft."}
+
+    edited_arg = clean_final if (clean_final and clean_final != clean_orig) else None
+    hindsight_res = remember_feedback(
+        "post",
+        clean_orig,
+        decision,
+        edited=edited_arg,
+        note=feedback_note,
+    )
+    hindsight_ok = hindsight_res is not None
+    saved_id = save_post_feedback(
+        {
+            "platform": platform,
+            "topic": topic,
+            "original_draft": clean_orig,
+            "final_draft": clean_final or clean_orig,
+            "decision": decision,
+            "feedback_note": (feedback_note or "").strip(),
+            "hindsight_saved": hindsight_ok,
+        },
+        user_email=user_email,
+    )
+    return {"saved_id": saved_id, "hindsight_saved": hindsight_ok, "decision": decision}
 
 
 def recall_context(query: str, budget: str = "low") -> str:
@@ -322,9 +507,10 @@ def audience_insights(user_email: str = "default") -> str:
 
     try:
         reflect_res = _memory_call(
-            memory.areflect,
+            "areflect",
+            timeout=REFLECT_TIMEOUT_SECONDS,
             bank_id=BANK,
-            budget="high",
+            budget="mid",
             query=f"""Analyze every post, engagement result, community comment, sentiment,
 and manager correction stored in this memory bank for {brand_name}. Use the actual evidence in memory,
 not generic social media advice.
@@ -339,27 +525,47 @@ Return exactly these seven numbered sections:
 7. 3 Things to do better next time""",
         )
         text_out = _text(reflect_res)
-        if text_out and not text_out.startswith("(") and len(text_out) > 40:
+        if text_out and not text_out.startswith("(") and "7." in text_out and len(text_out) > 200:
             return text_out
     except Exception:
         pass
 
-    # Resilient fallback: synthesize strategic audience insights tailored to this brand's niche
+    # Gather real evidence from memory recall and SQLite reply history before synthesizing
+    recalled_evidence = recall_context(
+        f"{brand_name} post performance engagement likes comments shares community interaction manager feedback",
+        budget="mid",
+    )
+    recent_replies = get_saved_emotion_replies(user_email, limit=8)
+    reply_summary = ""
+    if recent_replies:
+        lines = [
+            f"- [{r.get('platform', 'Social')}] Emotion={r.get('emotion', 'Neutral')}, "
+            f"Sentiment={r.get('sentiment', 'Neutral')}, Intent={r.get('intent', '')}"
+            for r in recent_replies
+        ]
+        reply_summary = "\n\nRecent Analyzed Audience Comments (SQLite):\n" + "\n".join(lines)
+
+    evidence_block = ""
+    if recalled_evidence and not recalled_evidence.startswith("(memory unavailable"):
+        evidence_block = f"\n\nRecalled Memory Bank Evidence:\n{recalled_evidence}"
+
     system = "You are SocialSpark's Audience Intelligence and Cognitive Reflection Engine. Provide actionable, structured audience insights."
     query = (
         f"Analyze audience engagement patterns, sentiment signals, and content preferences for '{brand_name}' ({industry}). "
-        f"Brand communication tone: {tone}.\n\n"
-        "Generate a structured audience reflection report with exactly these seven numbered sections:\n"
-        "1. What Audience Likes Most\n"
-        "2. What Audience Dislikes / Ignores\n"
-        "3. Best Post Styles for this audience\n"
-        "4. Best Topics\n"
-        "5. Best Time to Post\n"
-        "6. Community Sentiment Summary\n"
-        "7. 3 Things to do better next time\n\n"
-        "Be specific, insightful, and strategic. Avoid generic filler."
+        f"Brand communication tone: {tone}."
+        f"{evidence_block}{reply_summary}\n\n"
+        "Generate a complete, structured audience reflection report in clean Markdown with all seven numbered sections below "
+        "(keep each section concise so all 7 sections are complete):\n"
+        "### 1. What Audience Likes Most\n"
+        "### 2. What Audience Dislikes / Ignores\n"
+        "### 3. Best Post Styles for This Audience\n"
+        "### 4. Best Topics\n"
+        "### 5. Best Time to Post\n"
+        "### 6. Community Sentiment Summary\n"
+        "### 7. 3 Things to Do Better Next Time\n\n"
+        "Ground your insights in the evidence above where relevant. Be specific, insightful, and avoid generic filler."
     )
-    return chat(system, query)
+    return chat(system, query, max_tokens=2400)
 
 
 def analyze_brand_voice(
@@ -384,7 +590,7 @@ def analyze_brand_voice(
         "3. Sentence Structure: Pacing, typical sentence length, phrasing cadence, rhythm, formatting, and emoji/hashtag usage.\n"
         "4. Communication Tone: Emotional resonance, warmth, formality, humor, assertiveness, and audience relationship.\n"
         "5. Preferred Expressions: Signature phrases, opening hooks, transitions, call-to-actions, and sign-offs.\n"
-        "6. Brand Voice Summary: A clear, actionable directive (2-3 paragraphs) that guides any AI or writer to speak authentically as this brand.\n\n"
+        "6. Brand Voice Summary: A clear, actionable directive (1-2 concise paragraphs) that guides any AI or writer to speak authentically as this brand.\n\n"
         "Output strictly valid JSON with no markdown backticks, no code block wrapping, and no preamble:\n"
         "{\n"
         '  "personality": "...",\n'
@@ -406,34 +612,43 @@ def analyze_brand_voice(
         "Perform a rigorous linguistic and brand analysis and output the JSON Brand Voice Profile."
     )
 
-    raw_response = chat(system, user_prompt)
+    raw_response = chat(system, user_prompt, max_tokens=2000, json_mode=True)
     if raw_response.startswith("[LLM"):
         return {"error": raw_response}
 
-    cleaned = re.sub(r"^```(?:json)?\s*", "", raw_response.strip(), flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*```$", "", cleaned.strip())
-
-    try:
-        profile_analysis = json.loads(cleaned)
-    except Exception:
-        personality_match = re.search(r'"personality"\s*:\s*"([^"]+)"', raw_response)
-        vocab_match = re.search(r'"vocabulary"\s*:\s*"([^"]+)"', raw_response)
-        structure_match = re.search(r'"sentence_structure"\s*:\s*"([^"]+)"', raw_response)
-        tone_match = re.search(r'"communication_tone"\s*:\s*"([^"]+)"', raw_response)
-        expressions_match = re.search(r'"preferred_expressions"\s*:\s*"([^"]+)"', raw_response)
-        summary_match = re.search(r'"voice_summary"\s*:\s*"([^"]+)"', raw_response)
-
+    parsed = _parse_json_response(raw_response)
+    if parsed and parsed.get("voice_summary"):
         profile_analysis = {
-            "personality": personality_match.group(1) if personality_match else f"{preferred_tone}, Engaging, Authentic",
-            "vocabulary": vocab_match.group(1) if vocab_match else "Community-focused, value-driven, conversational",
-            "sentence_structure": structure_match.group(1) if structure_match else "Punchy hooks, clear body, concise call-to-action",
-            "communication_tone": tone_match.group(1) if tone_match else preferred_tone,
-            "preferred_expressions": expressions_match.group(1) if expressions_match else "Friendly openings, actionable questions",
-            "voice_summary": summary_match.group(1) if summary_match else raw_response[:300],
+            "personality": parsed.get("personality") or f"{preferred_tone}, Engaging, Authentic",
+            "vocabulary": parsed.get("vocabulary") or "Community-focused, value-driven, conversational",
+            "sentence_structure": parsed.get("sentence_structure") or "Punchy hooks, clear body, concise call-to-action",
+            "communication_tone": parsed.get("communication_tone") or preferred_tone,
+            "preferred_expressions": parsed.get("preferred_expressions") or "Friendly openings, actionable questions",
+            "voice_summary": parsed.get("voice_summary"),
+        }
+    else:
+        personality = _extract_json_field(raw_response, "personality", f"{preferred_tone}, Engaging, Authentic")
+        vocab = _extract_json_field(raw_response, "vocabulary", "Community-focused, value-driven, conversational")
+        structure = _extract_json_field(raw_response, "sentence_structure", "Punchy hooks, clear body, concise call-to-action")
+        tone_val = _extract_json_field(raw_response, "communication_tone", preferred_tone)
+        expressions = _extract_json_field(raw_response, "preferred_expressions", "Friendly openings, actionable questions")
+        summary = _extract_json_field(raw_response, "voice_summary")
+        if not summary:
+            summary = (
+                f"Speak authentically as {brand_name} ({industry or 'General'}) with a {tone_val} tone. "
+                f"Embody traits like {personality}, use vocabulary centered on {vocab}, and keep messaging {structure}."
+            )
+        profile_analysis = {
+            "personality": personality,
+            "vocabulary": vocab,
+            "sentence_structure": structure,
+            "communication_tone": tone_val,
+            "preferred_expressions": expressions,
+            "voice_summary": summary,
         }
 
     _try_memory_call(
-        memory.aretain,
+        "aretain",
         bank_id=BANK,
         context="brand_voice",
         timestamp=now(),
@@ -450,7 +665,7 @@ def draft_post(platform: str, topic: str, use_memory: bool = True, user_email: s
     topic = topic.strip()
     if not topic:
         return {"draft": "[Please enter a topic or subject]", "memory": ""}
-    
+
     brand = get_brand_profile(user_email)
     brand_context = ""
     if brand and brand.get("brand_name"):
@@ -471,12 +686,13 @@ def draft_post(platform: str, topic: str, use_memory: bool = True, user_email: s
         request = (f"Create a {platform} social media post for this exact user topic:\n"
                    f"{topic}\n\nInclude an engaging caption, suitable hashtags, a call to "
                    "action, and a suggested tone. Output only the finished content.")
-        draft = chat(system, request, max_tokens=650)
+        draft = chat(system, request, max_tokens=1500)
         if not (brand and "brewline" in brand.get("brand_name", "").lower()):
             draft = _enforce_brand_context(draft, topic, system, request)
         return {"draft": draft, "memory": ""}
 
-    recalled = recall_context(f"Exact topic: {topic}; platform: {platform}; related manager feedback", budget="low")
+    brand_prefix = f"Brand: {brand['brand_name']}; " if brand and brand.get("brand_name") else ""
+    recalled = recall_context(f"{brand_prefix}Exact topic: {topic}; platform: {platform}; related manager feedback", budget="low")
     system = (BASE_SYSTEM + brand_context + "\n\nUse the memories below only when they directly relate to "
               "the user's exact topic or selected platform. Ignore unrelated memories, "
               "including memories from a different product category or industry. Do not "
@@ -486,7 +702,7 @@ def draft_post(platform: str, topic: str, use_memory: bool = True, user_email: s
     request = (f"Create a {platform} social media post for this exact user topic:\n"
                f"{topic}\n\nAddress this topic directly. Include an engaging caption, suitable hashtags, a call to "
                "action, and a suggested tone. Output only the finished content.")
-    draft = chat(system, request, max_tokens=650)
+    draft = chat(system, request, max_tokens=1500)
     if not (brand and "brewline" in brand.get("brand_name", "").lower()):
         draft = _enforce_brand_context(draft, topic, system, request)
     return {"draft": draft, "memory": recalled}
@@ -508,7 +724,7 @@ def draft_reply(platform: str, user: str, comment: str, use_memory: bool = True,
 
     if not use_memory:
         system = BASE_SYSTEM + brand_context
-        draft = chat(system, f"Reply to this {platform} comment: {comment}")
+        draft = chat(system, f"Reply to this {platform} comment: {comment}", max_tokens=1000)
         if not (brand and "brewline" in brand.get("brand_name", "").lower()):
             draft = _enforce_brand_context(draft, comment, system, f"Reply to: {comment}")
         return {"draft": draft, "memory": ""}
@@ -518,7 +734,7 @@ def draft_reply(platform: str, user: str, comment: str, use_memory: bool = True,
               "\n\nReference relevant history naturally, match the tone that worked "
               "before, and never repeat a mistake. Keep it under 50 words.")
     request = f'{user} wrote on {platform}: "{comment}". Write our reply.'
-    draft = chat(system, request)
+    draft = chat(system, request, max_tokens=1000)
     if not (brand and "brewline" in brand.get("brand_name", "").lower()):
         draft = _enforce_brand_context(draft, comment, system, request)
     return {"draft": draft, "memory": recalled}
@@ -550,28 +766,18 @@ def analyze_comment(comment: str, platform: str = "Instagram") -> dict:
     )
 
     user_prompt = f"Platform: {platform}\nPlatform Context: {platform_guideline}\nComment:\n\"{comment}\"\n\nIdentify the emotion, sentiment, intent, context, and requirement."
-    raw = chat(system, user_prompt)
+    raw = chat(system, user_prompt, max_tokens=1500, json_mode=True)
     if raw.startswith("[LLM"):
         return {"error": raw}
 
-    cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip(), flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*```$", "", cleaned.strip())
-
-    try:
-        data = json.loads(cleaned)
-    except Exception:
-        def _extract(key, default=""):
-            m = re.search(rf'"{key}"\s*:\s*"((?:\\.|[^"\\])*)"', raw)
-            if m:
-                return m.group(1).replace(r'\"', '"').replace(r'\n', '\n')
-            return default
-
+    data = _parse_json_response(raw)
+    if not data:
         data = {
-            "emotion": _extract("emotion", "Neutral"),
-            "sentiment": _extract("sentiment", "Neutral"),
-            "intent": _extract("intent", "General inquiry or feedback"),
-            "context": _extract("context", "Social media interaction"),
-            "requirement": _extract("requirement", "Polite, constructive reply"),
+            "emotion": _extract_json_field(raw, "emotion", "Neutral"),
+            "sentiment": _extract_json_field(raw, "sentiment", "Neutral"),
+            "intent": _extract_json_field(raw, "intent", "General inquiry or feedback"),
+            "context": _extract_json_field(raw, "context", "Social media interaction"),
+            "requirement": _extract_json_field(raw, "requirement", "Polite, constructive reply"),
         }
 
     return data
@@ -638,31 +844,21 @@ def analyze_and_generate_replies(
         "Perform cognitive analysis and generate the three responses strictly adhering to JSON format."
     )
 
-    raw = chat(system, user_prompt)
+    raw = chat(system, user_prompt, max_tokens=2000, json_mode=True)
     if raw.startswith("[LLM"):
         return {"error": raw}
 
-    cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip(), flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*```$", "", cleaned.strip())
-
-    try:
-        data = json.loads(cleaned)
-    except Exception:
-        def _extract(key, default=""):
-            m = re.search(rf'"{key}"\s*:\s*"((?:\\.|[^"\\])*)"', raw)
-            if m:
-                return m.group(1).replace(r'\"', '"').replace(r'\n', '\n')
-            return default
-
+    data = _parse_json_response(raw)
+    if not data:
         data = {
-            "emotion": _extract("emotion", "Neutral"),
-            "sentiment": _extract("sentiment", "Neutral"),
-            "intent": _extract("intent", "General inquiry or feedback"),
-            "context": _extract("context", "Social media interaction"),
-            "requirement": _extract("requirement", "Polite and constructive reply"),
-            "friendly_response": _extract("friendly_response", ""),
-            "professional_response": _extract("professional_response", ""),
-            "empathetic_response": _extract("empathetic_response", ""),
+            "emotion": _extract_json_field(raw, "emotion", "Neutral"),
+            "sentiment": _extract_json_field(raw, "sentiment", "Neutral"),
+            "intent": _extract_json_field(raw, "intent", "General inquiry or feedback"),
+            "context": _extract_json_field(raw, "context", "Social media interaction"),
+            "requirement": _extract_json_field(raw, "requirement", "Polite and constructive reply"),
+            "friendly_response": _extract_json_field(raw, "friendly_response", ""),
+            "professional_response": _extract_json_field(raw, "professional_response", ""),
+            "empathetic_response": _extract_json_field(raw, "empathetic_response", ""),
         }
 
     if not data.get("friendly_response") and not data.get("professional_response"):
@@ -678,12 +874,12 @@ def analyze_and_generate_replies(
 
     # Log to Hindsight memory bank asynchronously / safely
     _try_memory_call(
-        memory.aretain,
+        "aretain",
         bank_id=BANK,
         context="emotion_reply",
         timestamp=now(),
         content=f'On {platform}, comment: "{comment}" (Emotion: {data.get("emotion")}, Sentiment: {data.get("sentiment")}). '
-                f'Generated responses: Friendly="{data.get("friendly_response")[:60]}...", Professional="{data.get("professional_response")[:60]}..."'
+                f'Generated responses: Friendly="{data.get("friendly_response", "")[:60]}...", Professional="{data.get("professional_response", "")[:60]}..."'
     )
 
     return data
