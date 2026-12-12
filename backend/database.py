@@ -1,4 +1,6 @@
 """SQLite database module for persistent Brand Voice Memory and user preferences."""
+from __future__ import annotations
+
 import os
 import sqlite3
 import json

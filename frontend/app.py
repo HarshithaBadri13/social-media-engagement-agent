@@ -1,4 +1,6 @@
 import html
+import importlib
+import importlib.util
 import json
 import re
 import sys
@@ -73,49 +75,66 @@ def render_html_block(html_content: str):
         st.markdown(cleaned, unsafe_allow_html=True)
 
 
-# Ensure workspace root is always on sys.path (works whether run via app.py or frontend/app.py)
+# Ensure workspace root is always on sys.path (works whether run via app.py, streamlit_app.py, or frontend/app.py)
 _HERE = Path(__file__).resolve()
 ROOT_DIR = _HERE.parent if (_HERE.parent / "backend").is_dir() else _HERE.parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from backend import agent
-try:
-    from backend.database import (
-        get_brand_profile,
-        save_brand_profile,
-        reset_brand_profile,
-        save_emotion_reply,
-        get_saved_emotion_replies,
-        save_post_feedback,
-        get_saved_post_feedback,
-    )
-except ImportError:
-    from database import (
-        get_brand_profile,
-        save_brand_profile,
-        reset_brand_profile,
-        save_emotion_reply,
-        get_saved_emotion_replies,
-        save_post_feedback,
-        get_saved_post_feedback,
-    )
+_REQUIRED_DB_EXPORTS = (
+    "get_brand_profile",
+    "save_brand_profile",
+    "reset_brand_profile",
+    "save_emotion_reply",
+    "get_saved_emotion_replies",
+    "save_post_feedback",
+    "get_saved_post_feedback",
+)
+
+
+def _load_backend_modules():
+    """Import backend.database and backend.agent reliably, including on Streamlit Cloud hot-reload."""
+    try:
+        db_mod = importlib.import_module("backend.database")
+        if not all(hasattr(db_mod, name) for name in _REQUIRED_DB_EXPORTS):
+            db_mod = importlib.reload(db_mod)
+    except ImportError:
+        db_path = ROOT_DIR / "backend" / "database.py"
+        spec = importlib.util.spec_from_file_location("backend.database", db_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not locate backend.database at {db_path}")
+        db_mod = importlib.util.module_from_spec(spec)
+        sys.modules["backend.database"] = db_mod
+        spec.loader.exec_module(db_mod)
+
+    try:
+        agent_mod = importlib.import_module("backend.agent")
+        if not hasattr(agent_mod, "record_post_decision"):
+            agent_mod = importlib.reload(agent_mod)
+    except ImportError:
+        agent_path = ROOT_DIR / "backend" / "agent.py"
+        spec = importlib.util.spec_from_file_location("backend.agent", agent_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not locate backend.agent at {agent_path}")
+        agent_mod = importlib.util.module_from_spec(spec)
+        sys.modules["backend.agent"] = agent_mod
+        spec.loader.exec_module(agent_mod)
+
+    return agent_mod, db_mod
+
+
+agent, _db = _load_backend_modules()
+get_brand_profile = _db.get_brand_profile
+save_brand_profile = _db.save_brand_profile
+reset_brand_profile = _db.reset_brand_profile
+save_emotion_reply = _db.save_emotion_reply
+get_saved_emotion_replies = _db.get_saved_emotion_replies
+save_post_feedback = _db.save_post_feedback
+get_saved_post_feedback = _db.get_saved_post_feedback
 
 # Attach database methods to agent module to handle running Streamlit caches
-if not hasattr(agent, "get_brand_profile"):
-    agent.get_brand_profile = get_brand_profile
-if not hasattr(agent, "save_brand_profile"):
-    agent.save_brand_profile = save_brand_profile
-if not hasattr(agent, "reset_brand_profile"):
-    agent.reset_brand_profile = reset_brand_profile
-if not hasattr(agent, "save_emotion_reply"):
-    agent.save_emotion_reply = save_emotion_reply
-if not hasattr(agent, "get_saved_emotion_replies"):
-    agent.get_saved_emotion_replies = get_saved_emotion_replies
-if not hasattr(agent, "save_post_feedback"):
-    agent.save_post_feedback = save_post_feedback
-if not hasattr(agent, "get_saved_post_feedback"):
-    agent.get_saved_post_feedback = get_saved_post_feedback
+for _fn_name in _REQUIRED_DB_EXPORTS:
+    setattr(agent, _fn_name, getattr(_db, _fn_name))
 
 st.set_page_config(
     page_title="Social Media Engagement Agent",
@@ -3614,4 +3633,4 @@ if st.session_state.get("page") not in ["landing", "signup", "dashboard"]:
     st.error(f"⚠️ Unrecognized page state: '{st.session_state.get('page')}'.")
     if st.button("Return to Landing Page", type="primary", key="btn_invalid_page_fallback"):
         st.session_state.page = "landing"
-        st.rerun()
+        st.rerun()

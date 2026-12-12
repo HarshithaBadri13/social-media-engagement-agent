@@ -1,4 +1,6 @@
 """Social media agent: Hindsight memory layer, Brand Voice, and LLM logic."""
+from __future__ import annotations
+
 import os
 import asyncio
 import re
