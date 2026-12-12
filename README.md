@@ -69,55 +69,7 @@ Add this to ".gitignore":
 venv/
 __pycache__/
 
-▶️ Run Locally
 
-Start the Streamlit application using:
-
-python -m streamlit run app.py
-
-The application will normally be available at:
-
-http://localhost:8501/
-
-You can also open:
-
-http://127.0.0.1:8501/
-
-🌐 Deployment
-
-This application can be deployed using Streamlit Community Cloud.
-
-Deployment steps
-
-1. Push the project to GitHub.
-2. Open Streamlit Community Cloud.
-3. Connect your GitHub account.
-4. Select the repository.
-5. Select the required branch.
-6. Select "app.py" as the main file.
-7. Add required API keys under Secrets.
-8. Deploy the application.
-
-For deployment, use Streamlit Secrets instead of committing API keys to GitHub.
-
-🔑 Environment Variables
-
-The application may require the following:
-
-Variable| Purpose
-"GROQ_API_KEY"| Access to the AI/LLM service
-
-Add only the variables actually required by your implementation.
-
-🔄 Updating the Application
-
-After modifying the code:
-
-git add .
-git commit -m "Update application"
-git push
-
-If the GitHub repository is connected to Streamlit Cloud, the deployed application can automatically rebuild from the updated repository.
 
 🎯 Project Goal
 
@@ -138,4 +90,4 @@ python -m streamlit run app.py
 
 Local URL:
 
-https://social-media-engagement-agent-ggc893pragq4mtinjuxnvx.streamlit.app/                                     
+https://social-media-engagement-agent-doznsj4on86z5mkbawvgsg.streamlit.app/
