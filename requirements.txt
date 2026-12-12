@@ -1,4 +1,5 @@
 hindsight-client>=0.4
 groq>=0.9
+openai>=1.0
 streamlit>=1.38
 python-dotenv>=1.0

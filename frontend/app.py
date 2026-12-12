@@ -136,6 +136,10 @@ get_saved_post_feedback = _db.get_saved_post_feedback
 for _fn_name in _REQUIRED_DB_EXPORTS:
     setattr(agent, _fn_name, getattr(_db, _fn_name))
 
+# Sync Streamlit Cloud st.secrets & any session key overrides into os.environ before worker threads run
+if hasattr(agent, "sync_streamlit_secrets"):
+    agent.sync_streamlit_secrets(st.session_state.get("runtime_api_keys"))
+
 st.set_page_config(
     page_title="Social Media Engagement Agent",
     page_icon="✨",
@@ -2564,6 +2568,14 @@ with st.sidebar:
     voice_dot = "dot-teal" if brand_configured else "dot-amber"
     voice_badge_cls = "status-badge-teal" if brand_configured else "status-badge-amber"
     voice_val = escape_html_text(saved_brand['brand_name']) if brand_configured else "Not Configured"
+    p_status = agent.get_provider_status() if hasattr(agent, "get_provider_status") else {
+        "groq": True, "openai": False, "hindsight": True,
+        "llm_label": "Groq Ready", "memory_label": "Hindsight DB",
+    }
+    llm_dot = "dot-cyan" if (p_status.get("groq") or p_status.get("openai")) else "dot-amber"
+    llm_badge_cls = "status-badge-cyan" if (p_status.get("groq") or p_status.get("openai")) else "status-badge-amber"
+    mem_dot = "dot-purple" if p_status.get("hindsight") else "dot-amber"
+    mem_badge_cls = "status-badge-purple" if p_status.get("hindsight") else "status-badge-amber"
     st.markdown(
         f"""
         <div class="sidebar-nav-heading" style="margin-top: 1.85rem; margin-bottom: 0.8rem;">
@@ -2580,14 +2592,14 @@ with st.sidebar:
                 <span class="status-badge {voice_badge_cls}">{voice_val}</span>
             </div>
             <div class="status-row">
-                <span class="status-dot dot-purple"></span>
+                <span class="status-dot {mem_dot}"></span>
                 <span class="status-label">Memory Engine</span>
-                <span class="status-badge status-badge-purple">Hindsight DB</span>
+                <span class="status-badge {mem_badge_cls}">{escape_html_text(p_status.get("memory_label", "Hindsight DB"))}</span>
             </div>
             <div class="status-row">
-                <span class="status-dot dot-cyan"></span>
+                <span class="status-dot {llm_dot}"></span>
                 <span class="status-label">Fast LLM</span>
-                <span class="status-badge status-badge-cyan">Groq Turbo</span>
+                <span class="status-badge {llm_badge_cls}">{escape_html_text(p_status.get("llm_label", "Groq Ready"))}</span>
             </div>
             <div class="status-row">
                 <span class="status-dot dot-pink"></span>
@@ -2605,6 +2617,26 @@ with st.sidebar:
         """,
         unsafe_allow_html=True,
     )
+
+    with st.expander("🔑 API Keys (Streamlit Cloud / Session)", expanded=not (p_status.get("groq") or p_status.get("openai"))):
+        st.caption("Configure keys here for this session or in Streamlit Cloud → App Settings → Secrets.")
+        with st.form("sidebar_api_keys_form"):
+            in_groq = st.text_input("Groq API Key", type="password", placeholder="gsk_...")
+            in_openai = st.text_input("OpenAI API Key", type="password", placeholder="sk-...")
+            in_hindsight = st.text_input("Hindsight API Key", type="password", placeholder="hsk_...")
+            if st.form_submit_button("Save API Keys", use_container_width=True):
+                overrides = dict(st.session_state.get("runtime_api_keys") or {})
+                if in_groq.strip():
+                    overrides["GROQ_API_KEY"] = in_groq.strip()
+                if in_openai.strip():
+                    overrides["OPENAI_API_KEY"] = in_openai.strip()
+                if in_hindsight.strip():
+                    overrides["HINDSIGHT_API_KEY"] = in_hindsight.strip()
+                st.session_state["runtime_api_keys"] = overrides
+                if hasattr(agent, "sync_streamlit_secrets"):
+                    agent.sync_streamlit_secrets(overrides)
+                st.toast("API keys applied for this session!")
+                st.rerun()
 
     if st.button("↪  Sign out", use_container_width=True, key="sidebar_sign_out"):
         st.session_state.page = "landing"

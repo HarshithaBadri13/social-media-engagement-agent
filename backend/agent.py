@@ -55,6 +55,23 @@ import threading
 ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 _env_lock = threading.Lock()
 _env_mtime = None
+_KNOWN_SETTING_KEYS = (
+    "GROQ_API_KEY",
+    "GROQ_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_ADMIN_API_KEY",
+    "OPENAI_KEY",
+    "HINDSIGHT_URL",
+    "HINDSIGHT_API_KEY",
+    "BANK_ID",
+    "LLM_MODEL",
+    "LLM_FALLBACK_MODEL",
+)
+
+
+def _is_placeholder(val: str) -> bool:
+    v = (val or "").strip().lower()
+    return not v or (v.startswith("your_") and v.endswith("_here")) or v in ("none", "null", "changeme")
 
 
 def _refresh_env():
@@ -72,21 +89,88 @@ def _refresh_env():
             _env_mtime = mtime
 
 
+def _lookup_in_mapping(mapping, target_key: str) -> str:
+    """Recursively look up a key (case-insensitive) in Streamlit secrets mappings."""
+    target_lower = target_key.lower()
+    try:
+        items = list(mapping.items())
+    except Exception:
+        return ""
+    for k, v in items:
+        if str(k).strip().lower() == target_lower and not hasattr(v, "items"):
+            s = str(v or "").strip()
+            if not _is_placeholder(s):
+                return s
+    for _, v in items:
+        if hasattr(v, "items"):
+            found = _lookup_in_mapping(v, target_key)
+            if found:
+                return found
+    return ""
+
+
 def _get_setting(key: str, default: str = "") -> str:
     """Read configuration from environment variables, .env, or Streamlit secrets."""
     _refresh_env()
     val = os.getenv(key)
-    if val is not None and str(val).strip():
+    if val is not None and not _is_placeholder(str(val)):
         return str(val).strip()
     try:
         import streamlit as st
-        if hasattr(st, "secrets") and key in st.secrets:
-            secret_val = st.secrets[key]
-            if secret_val is not None and str(secret_val).strip():
-                return str(secret_val).strip()
+        if hasattr(st, "secrets"):
+            found = _lookup_in_mapping(st.secrets, key)
+            if found:
+                return found
     except Exception:
         pass
     return default
+
+
+def sync_streamlit_secrets(overrides: dict | None = None):
+    """Sync Streamlit Cloud st.secrets and session overrides into os.environ for worker threads."""
+    global BANK
+    _refresh_env()
+    try:
+        import streamlit as st
+        if hasattr(st, "secrets"):
+            for k in _KNOWN_SETTING_KEYS:
+                if _is_placeholder(os.getenv(k, "")):
+                    found = _lookup_in_mapping(st.secrets, k)
+                    if found:
+                        os.environ[k] = found
+    except Exception:
+        pass
+    if overrides:
+        for k, v in overrides.items():
+            clean_v = (v or "").strip()
+            if clean_v and not _is_placeholder(clean_v):
+                os.environ[k] = clean_v
+    BANK = _get_setting("BANK_ID", "socialspark-agent")
+
+
+def get_provider_status() -> dict:
+    """Return configured API key status for UI diagnostics."""
+    groq_ok = bool(_get_setting("GROQ_API_KEY") or _get_setting("GROQ_KEY"))
+    openai_ok = bool(
+        _get_setting("OPENAI_API_KEY")
+        or _get_setting("OPENAI_ADMIN_API_KEY")
+        or _get_setting("OPENAI_KEY")
+    )
+    hindsight_ok = bool(_get_setting("HINDSIGHT_API_KEY"))
+    if groq_ok:
+        llm_label = "Groq Ready"
+    elif openai_ok:
+        llm_label = "OpenAI Ready"
+    else:
+        llm_label = "Missing Key"
+    memory_label = "Hindsight Cloud" if hindsight_ok else "Local SQLite"
+    return {
+        "groq": groq_ok,
+        "openai": openai_ok,
+        "hindsight": hindsight_ok,
+        "llm_label": llm_label,
+        "memory_label": memory_label,
+    }
 
 
 _refresh_env()
@@ -249,13 +333,24 @@ def _parse_json_response(raw: str) -> dict | None:
 
 _working_model = None
 _groq_clients = {}
+_openai_clients = {}
+
+
+def _short_err(err: Exception) -> str:
+    msg = str(err).strip().replace("\n", " ")
+    return msg[:140] + ("..." if len(msg) > 140 else "")
 
 
 def chat(system: str, user: str, max_tokens: int = 1200, json_mode: bool = False) -> str:
     """Call LLM (Groq or OpenAI fallback), caching clients & models thread-safely."""
     global _working_model
-    groq_key = _get_setting("GROQ_API_KEY")
-    openai_key = _get_setting("OPENAI_API_KEY") or _get_setting("OPENAI_ADMIN_API_KEY")
+    groq_key = _get_setting("GROQ_API_KEY") or _get_setting("GROQ_KEY")
+    openai_key = (
+        _get_setting("OPENAI_API_KEY")
+        or _get_setting("OPENAI_ADMIN_API_KEY")
+        or _get_setting("OPENAI_KEY")
+    )
+    provider_errors = []
 
     # 1. Try Groq if key is present
     if groq_key:
@@ -276,6 +371,7 @@ def chat(system: str, user: str, max_tokens: int = 1200, json_mode: bool = False
                 if m not in all_models:
                     all_models.append(m)
 
+            last_groq_err = None
             for model in all_models:
                 try:
                     kwargs = {
@@ -304,18 +400,26 @@ def chat(system: str, user: str, max_tokens: int = 1200, json_mode: bool = False
                             _working_model = model
                         return content
                 except Exception as model_err:
+                    last_groq_err = model_err
                     err_str = str(model_err)
                     if "401" in err_str or "invalid_api_key" in err_str:
                         break  # Key is invalid, proceed to fallback provider
                     continue
-        except Exception:
-            pass
+            if last_groq_err:
+                provider_errors.append(f"Groq: {_short_err(last_groq_err)}")
+        except Exception as groq_err:
+            provider_errors.append(f"Groq: {_short_err(groq_err)}")
 
     # 2. Try OpenAI if key is present
     if openai_key:
         try:
             from openai import OpenAI
-            client = OpenAI(api_key=openai_key)
+            with _llm_lock:
+                if openai_key not in _openai_clients:
+                    _openai_clients[openai_key] = OpenAI(api_key=openai_key)
+                client = _openai_clients[openai_key]
+
+            last_openai_err = None
             for model in ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"]:
                 try:
                     kwargs = {
@@ -330,18 +434,32 @@ def chat(system: str, user: str, max_tokens: int = 1200, json_mode: bool = False
                         kwargs["max_tokens"] = max_tokens
                     if json_mode:
                         kwargs["response_format"] = {"type": "json_object"}
-                    response = client.chat.completions.create(**kwargs)
+                    try:
+                        response = client.chat.completions.create(**kwargs)
+                    except Exception as rf_err:
+                        if json_mode and "response_format" in str(rf_err).lower():
+                            kwargs.pop("response_format", None)
+                            response = client.chat.completions.create(**kwargs)
+                        else:
+                            raise
                     content = _strip_think_tags(response.choices[0].message.content or "")
                     if content:
                         return content
-                except Exception:
+                except Exception as oa_err:
+                    last_openai_err = oa_err
+                    err_str = str(oa_err).lower()
+                    if "401" in err_str or "invalid_api_key" in err_str or "insufficient_quota" in err_str or "credit_balance_exhausted" in err_str:
+                        break
                     continue
-        except Exception:
-            pass
+            if last_openai_err:
+                provider_errors.append(f"OpenAI: {_short_err(last_openai_err)}")
+        except Exception as oa_outer_err:
+            provider_errors.append(f"OpenAI: {_short_err(oa_outer_err)}")
 
     if not groq_key and not openai_key:
-        return "[LLM unavailable: please set a valid GROQ_API_KEY or OPENAI_API_KEY in your .env file]"
-    return "[LLM error: Invalid or expired API Key. Please verify GROQ_API_KEY or OPENAI_API_KEY in your .env file]"
+        return "[LLM unavailable: GROQ_API_KEY or OPENAI_API_KEY is not configured. Add it in Streamlit App Settings -> Secrets, .env, or Sidebar -> API Keys.]"
+    details = "; ".join(provider_errors) if provider_errors else "Unknown API error"
+    return f"[LLM error: {details}]"
 
 
 def _platform_guidance(platform: str) -> str:
